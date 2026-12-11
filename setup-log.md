@@ -238,15 +238,203 @@ The role is not a superuser, and the connection used a password over TLS.
 
 ---
 
-## 8. Next Steps
+## 8. Dataset Selection (Project 1, Part B)
+
+### 8.1 Choice
+
+| Item | Value |
+|---|---|
+| Dataset | Sample Superstore (`sample_superstore.csv`) |
+| Source | Kaggle |
+| Rows | 9,994 |
+| Columns | 19 |
+
+**Why this dataset:** it is close to the roadmap's target of about 10,000 rows, it is retail data, and it has the columns needed for three dashboards: financial (sales, profit), product (category, product) and customer (segment, location). It is fairly clean, so Part B can focus on learning the pipeline. A much messier set, such as the UCI Online Retail data, is better saved for Project 4.
+
+**Column names (19):**
+
+| Group | Columns |
+|---|---|
+| Order | `Row ID`, `Order ID`, `Order Date`, `Ship Date`, `Ship Mode` |
+| Customer and place | `Customer ID`, `Segment`, `Country`, `City`, `State`, `Region` |
+| Product | `Product ID`, `Category`, `Sub-Category`, `Product Name` |
+| Measures | `Sales`, `Quantity`, `Discount`, `Profit` |
+
+This version has no `Postal Code` or `Customer Name` column.
+
+### 8.2 First inspection
+
+I opened the file and looked through it by eye. At about 10,000 rows I could not pinpoint any obvious problems, which says more about the method than the data: hand inspection does not scale, so the data was profiled with code instead. The profiling below found several problems that were invisible by eye.
+
+### 8.3 Profiling results
+
+The first pass used Python's standard library on the file as downloaded. It still has to be reproduced inside the VM with `pandas` (see section 9).
+
+| Check | Result | What to do |
+|---|---|---|
+| Encoding and shape | UTF-8, no byte-order mark, 9,994 rows, 19 columns, no malformed rows | Nothing |
+| Missing values | None. No blank cells in any column | Nothing |
+| Exact duplicate rows | 0 | Nothing |
+| Near-duplicate rows | Row IDs `3406` and `3407` are identical in every column except `Row ID` | Decide whether it is a genuine repeated order line or a duplicate to drop |
+| **Date formats** | **Mixed.** `Order Date` is slash style such as `4/15/2017` in 5,952 rows and zero-padded dash style such as `11-08-2016` in 4,042 rows. `Ship Date` is mixed the same way. | Parse both styles into one `DATE` type |
+| Text whitespace | 16 `Product Name` values have a trailing space | Trim before loading |
+| Odd characters | 278 `Product Name` values contain non-breaking spaces (`\xa0`) | Replace with normal spaces |
+| **Product keys** | 1,862 distinct `Product ID` values but 1,850 distinct names. 32 IDs map to two different names, and 16 names map to two IDs. Each ID has one category and sub-category. | Decide how the products table is keyed |
+| Customers | 793 distinct. Each has exactly one `Segment` | Segment can live on the customer |
+| Orders | 5,009 distinct. Each has one customer, one order date, one ship date and one ship mode | Those fields can live on the order |
+| Locations | 780 of the 793 customers appear with more than one city/state combination | Location belongs on the order, not the customer |
+| Numeric columns | All numeric. `Quantity` is a whole number from 1 to 14. `Discount` runs from 0 to 0.8 with 4,798 zeros. | Nothing |
+| Profit | Ranges from -6,599.98 to 8,399.98. 1,871 rows are negative and 65 are zero. | Keep. Loss-making lines are a business signal, not an error |
+| Country | One value: United States. 49 distinct states and 531 cities | Nothing |
+
+**How the date format was worked out.** In the slash style the second field is above 12 in every row, so it is month/day/year. The dash style never goes above 12 in either field, so it cannot be told apart by looking. I tested both readings against ship dates. Read month-first, every ship date falls 0 to 7 days after its order date and none falls before it. Read day-first, 1,708 rows ship before they were ordered. So the dash style is `MM-DD-YYYY`, and both styles are month-first. A single order always uses one style across all of its lines.
+
+### 8.4 First idea for the tables
+
+My first idea was that the product columns (product ID, name, category and so on) belong in their own table, separate from the orders. The profiling supports that and adds a draft layout, still to be finalised in the schema step:
+
+| Table | Holds | Key notes |
+|---|---|---|
+| `customers` | `Customer ID`, `Segment` | One row per customer |
+| `orders` | `Order ID`, customer, order date, ship date, ship mode, city, state, region | Location sits here because customers ship to many places |
+| `products` | Product, name, category, sub-category | Keyed with a new `product_key` (see section 9.2) |
+| `order_items` | `Row ID`, order, product, sales, quantity, discount, profit | One row per order line |
+
+### 8.5 Profiling checklist
+
+- [x] Read the file with the correct encoding
+- [x] Count missing values per column
+- [x] Count exact duplicate rows
+- [x] Check that the date columns parse, and in which format
+- [x] Postal codes: not applicable, because this version has no `Postal Code` column
+- [x] Check whether each product ID maps to exactly one product name (it does not: 32 conflicts)
+- [x] Check that numeric columns (sales, profit) contain only numbers
+- [ ] Run `check_superstore.py` in the VM to reproduce the profiling counts with `pandas` (the loader repeats the key checks, but this one is still to do)
+- [x] Decide what to do with the near-duplicate rows `3406` and `3407` (kept both, see section 9.2)
+- [x] Decide how the products table is keyed (new `product_key`, see section 9.2)
+
+---
+
+## 9. Schema Design and Data Load
+
+### 9.1 Moving the data into the VM
+
+Copied the CSV from Windows into the VM over the same SSH door, with `scp`. Note the capital `-P` for the port, which is the opposite of `ssh -p`:
+
+```powershell
+scp -P 2222 "$HOME\Downloads\Sample_ Superstore.csv" tekon@127.0.0.1:~/superstore.csv
+```
+
+Checked it arrived intact: 2.1 MB and 9,995 lines (9,994 rows plus the header).
+
+Python 3.14 was already on the server but `pandas` was not. Ubuntu blocks `pip install` into the system Python because the operating system's own tools depend on it, so I used a **virtual environment**, a private folder of packages for one project:
+
+```bash
+sudo apt install -y python3-venv python3-pip
+mkdir -p ~/retail-pipeline/data
+cd ~/retail-pipeline
+python3 -m venv .venv
+source .venv/bin/activate
+pip install pandas sqlalchemy psycopg2-binary
+```
+
+| Package | Version | Used for |
+|---|---|---|
+| `pandas` | 3.1.2 | Reading and cleaning the CSV |
+| `sqlalchemy` | 2.1.10 | Connecting to PostgreSQL and writing the tables |
+| `psycopg2-binary` | 2.9.13 | The driver SQLAlchemy uses to talk to PostgreSQL |
+
+### 9.2 Design decisions
+
+**Four tables:**
+
+```
+customers ──< orders ──< order_items >── products
+```
+
+| Table | Key | Notes |
+|---|---|---|
+| `customers` | `customer_id` | One row per customer, with its segment |
+| `orders` | `order_id` | Dates, ship mode and **location** live here, because customers ship to many places. Checked: every order has exactly one city, state and region |
+| `products` | `product_key` (new, auto-numbered) | `UNIQUE (product_id, product_name)` |
+| `order_items` | `row_id` | One row per order line, pointing to its order and product |
+
+**Product key.** In the source, 32 product IDs each carry two different products (`FUR-FU-10004848` is both a wooden picture frame and a wall clock), and 16 product names carry several IDs (generic names such as "Staples" have up to 10). Trimming the spaces and fixing the odd characters did not change those counts, so these are real conflicts in the source, not formatting noise. Neither the ID nor the name can be a key, so I chose a **surrogate key**: a new auto-numbered `product_key`, with the original `Product ID` kept as an ordinary column so every row can be traced back to the source.
+
+**The risk, and how it is controlled.** A surrogate key does not decide what makes two rows the same product, and an auto-numbered key will happily number the same product twice if it is loaded twice. So the natural identity is enforced separately: `UNIQUE (product_id, product_name)`. There are 1,894 distinct pairs, so `products` has 1,894 rows.
+
+**Near-duplicate rows.** Rows `3406` and `3407` match in every column except `Row ID`. They are two lines of the same order, so I kept both. `Row ID` is the primary key of `order_items`, and the source treats them as separate lines.
+
+**Constraints that guard the data.** The database refuses a ship date earlier than the order date, a quantity of zero or less, a discount outside 0 to 1, and negative sales. Foreign keys refuse an order line whose order or product does not exist. Negative profit is allowed on purpose: 1,871 order lines lose money, and that is a business signal, not an error.
+
+**Indexes.** On `orders(customer_id)`, `orders(order_date)`, `order_items(order_id)` and `order_items(product_key)`, because those are the columns the dashboards will join and filter on.
+
+The full definition is in `schema.sql`, which drops and rebuilds the tables so it is safe to re-run.
+
+### 9.3 The loading script
+
+`load_superstore.py` runs four stages:
+
+1. **Extract.** Read every column as text, so pandas cannot guess types and silently damage values.
+2. **Clean.** Replace the non-breaking spaces, collapse repeated spaces and trim the ends. Parse the two date styles, each with its own explicit format. Convert the numbers to exact decimals.
+3. **Build tables.** Split the flat file into the four tables, and refuse to continue if any key is not unique.
+4. **Load.** Write everything in **one transaction**, then check the counts and totals before committing. If anything fails, nothing is half-loaded.
+
+Design choices worth remembering:
+
+- **Dates.** One column mixed `MM/DD/YYYY` and `MM-DD-YYYY`. The dash style could not be identified by looking at it, because no value went above 12 in either field. I tested both readings against the ship dates: read month-first, every order ships 0 to 7 days after it was placed, and read day-first, 1,708 rows ship before they were ordered.
+- **Exact decimals.** Money is held as `Decimal`, not float, so no rounding noise creeps in.
+- **Product keys.** The database hands out `product_key` when products are inserted, so the script reads the keys back and attaches them to each order line.
+- **Re-runnable.** The load empties the tables first, so running it twice does not duplicate rows.
+- **Password.** Read from the `RETAIL_DB_PASSWORD` environment variable, never written in the file, because the file goes on GitHub. Entered with `read -s`, which neither shows it nor saves it in the shell history.
+- **Dry run.** `--dry-run` does everything except write to the database, so the cleaning can be tested on its own.
+
+### 9.4 Result
+
+| Table | Rows loaded |
+|---|---|
+| `customers` | 793 |
+| `products` | 1,894 |
+| `orders` | 5,009 |
+| `order_items` | 9,994 |
+
+Total sales of 2,297,200.8603 and total profit of 286,397.0217 match the CSV exactly.
+
+I also checked the result from the database's side with a join across two tables:
+
+```sql
+SELECT p.category, ROUND(SUM(oi.sales),2) AS sales, ROUND(SUM(oi.profit),2) AS profit
+FROM order_items oi JOIN products p USING (product_key)
+GROUP BY p.category ORDER BY sales DESC;
+```
+
+| Category | Sales | Profit |
+|---|---|---|
+| Technology | 836,154.03 | 145,454.95 |
+| Furniture | 741,999.80 | 18,451.27 |
+| Office Supplies | 719,047.03 | 122,490.80 |
+
+Furniture earns almost as much in sales as Technology but about a tenth of the profit. That is the kind of finding the Product Performance dashboard should show.
+
+---
+
+## 10. Next Steps
 
 - [x] Run `sudo apt update && sudo apt upgrade -y`
 - [x] Install PostgreSQL
 - [x] Create the retail database and a non-admin user
-- [ ] Create the GitHub repository and commit this log
+- [x] Create the GitHub repository and commit this log
+- [x] Copy the dataset into the VM with `scp`
+- [x] Design the relational schema
+- [x] Write the cleaning and loading script, and load the data
+- [ ] Run `check_superstore.py` in the VM (profiling with `pandas`)
+- [ ] Add `schema.sql`, `load_superstore.py` and a `.gitignore` to the GitHub repository
+- [ ] Draw the ERD
+- [ ] Create a read-only database role for the dashboards
+- [ ] Connect Power BI to the database
+- [ ] Build the three dashboards: Financial Health, Product Performance, Customer Demographics
+- [ ] Record the 1-minute Loom walkthrough
+- [ ] Finish the README: architecture diagram, tech stack, how to run it
 
 ---
 
-## 9. What I Would Do Differently
-
-**[YOUR WORDS]** Two or three sentences. For example: what I would check first next time.
